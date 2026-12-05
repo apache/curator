@@ -541,6 +541,13 @@ public class LeaderLatch implements Closeable {
             debugCheckLeaderShipLatch.await();
         }
 
+        // The latch may have been closed while this callback was pending. close() clears ourPath, so going on
+        // would take the missing node for a lost one and reset() a latch that is closed.
+        if (state.get() != State.STARTED) {
+            log.debug("[id={}] latch is no longer started; ignoring checkLeadership", id);
+            return;
+        }
+
         final String localOurPath = ourPath.get();
         List<String> sortedChildren = LockInternals.getSortedChildren(LOCK_NAME, sorter, children);
         int ourIndex = (localOurPath != null) ? sortedChildren.indexOf(ZKPaths.getNodeFromPath(localOurPath)) : -1;
@@ -556,6 +563,9 @@ public class LeaderLatch implements Closeable {
         if (ourIndex == 0) {
             client.getData()
                     .inBackground((client, event) -> {
+                        if (state.get() != State.STARTED) {
+                            return;
+                        }
                         final long ephemeralOwner =
                                 event.getStat() != null ? event.getStat().getEphemeralOwner() : -1;
                         final long thisSessionId =
@@ -607,6 +617,8 @@ public class LeaderLatch implements Closeable {
             public void processResult(CuratorFramework client, CuratorEvent event) throws Exception {
                 if (event.getResultCode() == KeeperException.Code.OK.intValue()) {
                     checkLeadership(event.getChildren());
+                } else if (state.get() != State.STARTED) {
+                    log.debug("[id={}] latch is no longer started; ignoring getChildren result", id);
                 } else if (event.getResultCode() == KeeperException.Code.NONODE.intValue()) {
                     log.debug("[id={}] latchPath has gone; reset", id);
                     // This is possible when RECONNECTED during:

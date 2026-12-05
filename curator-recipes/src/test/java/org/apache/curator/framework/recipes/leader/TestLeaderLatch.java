@@ -270,6 +270,39 @@ public class TestLeaderLatch extends BaseClassForTests {
     }
 
     @Test
+    public void testCheckLeadershipAfterCloseDoesNotReset() throws Exception {
+        final String latchPath = "/testCheckLeadershipAfterCloseDoesNotReset";
+        final Timing2 timing = new Timing2();
+        final AtomicInteger resetsAfterClose = new AtomicInteger();
+        final AtomicBoolean closed = new AtomicBoolean();
+        try (CuratorFramework client = CuratorFrameworkFactory.newClient(
+                server.getConnectString(), timing.session(), timing.connection(), new RetryOneTime(1))) {
+            client.start();
+            LeaderLatch latch = new LeaderLatch(client, latchPath, "1") {
+                @Override
+                void reset() throws Exception {
+                    if (closed.get()) {
+                        resetsAfterClose.incrementAndGet();
+                    }
+                    super.reset();
+                }
+            };
+            // hold the first checkLeadership() so the latch can be closed while its getChildren callback is pending
+            latch.debugCheckLeaderShipLatch = new CountDownLatch(1);
+            latch.start();
+            timing.sleepABit();
+
+            closed.set(true);
+            latch.close();
+            latch.debugCheckLeaderShipLatch.countDown();
+            timing.sleepABit();
+
+            assertEquals(0, resetsAfterClose.get());
+            assertFalse(latch.hasLeadership());
+        }
+    }
+
+    @Test
     public void testSessionInterruptionDoNotCauseBrainSplit() throws Exception {
         final String latchPath = "/testSessionInterruptionDoNotCauseBrainSplit";
         final Timing2 timing = new Timing2();
