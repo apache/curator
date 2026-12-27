@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.curator.framework.CuratorFramework;
+import org.apache.curator.framework.api.CuratorClosedException;
 import org.apache.curator.framework.recipes.locks.InterProcessMutex;
 import org.apache.curator.framework.state.ConnectionState;
 import org.apache.curator.utils.CloseableExecutorService;
@@ -455,7 +456,11 @@ public class LeaderSelector implements Closeable {
                     }
 
                     ThreadUtils.checkInterrupted(e);
-                    log.error("The leader threw an exception", e);
+                    if (e instanceof CuratorClosedException && state.get() == State.CLOSED) {
+                        log.debug("Client closed before the selector could release leadership");
+                    } else {
+                        log.error("The leader threw an exception", e);
+                    }
                     // ignore errors - this is just a safety
                 } finally {
                     if (wasInterrupted) {
