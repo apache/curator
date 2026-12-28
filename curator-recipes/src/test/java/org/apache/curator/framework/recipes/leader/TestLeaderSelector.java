@@ -28,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Queues;
 import com.google.common.collect.Sets;
+import java.io.StringWriter;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -53,10 +54,57 @@ import org.apache.curator.test.TestingServer;
 import org.apache.curator.test.Timing;
 import org.apache.curator.test.compatibility.Timing2;
 import org.apache.curator.utils.CloseableUtils;
+import org.apache.log4j.Level;
+import org.apache.log4j.Logger;
+import org.apache.log4j.PatternLayout;
+import org.apache.log4j.WriterAppender;
 import org.junit.jupiter.api.Test;
 
 public class TestLeaderSelector extends BaseClassForTests {
     private static final String PATH_NAME = "/one/two/me";
+
+    @Test
+    public void testClientClosedBeforeMutexRelease() throws Exception {
+        Timing2 timing = new Timing2();
+        CountDownLatch leading = new CountDownLatch(1);
+        Semaphore finish = new Semaphore(0);
+        LeaderSelectorListener listener = new LeaderSelectorListenerAdapter() {
+            @Override
+            public void takeLeadership(CuratorFramework client) {
+                leading.countDown();
+                finish.acquireUninterruptibly();
+            }
+        };
+
+        AtomicInteger failedReleases = new AtomicInteger();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        StringWriter errors = new StringWriter();
+        WriterAppender appender = new WriterAppender(new PatternLayout("%m%n"), errors);
+        appender.setThreshold(Level.ERROR);
+        Logger logger = Logger.getLogger(LeaderSelector.class);
+        logger.addAppender(appender);
+        try {
+            try (CuratorFramework client =
+                            CuratorFrameworkFactory.newClient(server.getConnectString(), new RetryOneTime(1));
+                    LeaderSelector selector = new LeaderSelector(client, PATH_NAME, executor, listener)) {
+                client.start();
+                selector.failedMutexReleaseCount = failedReleases;
+                selector.start();
+                assertTrue(timing.awaitLatch(leading));
+            } finally {
+                // Let the worker attempt release only after both the selector and client have closed.
+                finish.release();
+            }
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(timing.forWaiting().milliseconds(), TimeUnit.MILLISECONDS));
+            assertEquals(1, failedReleases.get());
+            assertEquals("", errors.toString());
+        } finally {
+            executor.shutdownNow();
+            logger.removeAppender(appender);
+            appender.close();
+        }
+    }
 
     @Test
     public void testInterruption() throws Exception {
