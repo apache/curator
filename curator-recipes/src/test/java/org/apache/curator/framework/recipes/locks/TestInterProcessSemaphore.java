@@ -26,12 +26,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Queues;
+import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,6 +55,7 @@ import org.apache.curator.utils.CloseableUtils;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.WatchedEvent;
 import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.ZooKeeper;
 import org.junit.jupiter.api.Test;
 
 @SuppressWarnings({"SynchronizationOnLocalVariableOrMethodParameter"})
@@ -490,6 +493,111 @@ public class TestInterProcessSemaphore extends BaseClassForTests {
             assertNull(semaphore.acquire(timing.forWaiting().seconds(), TimeUnit.SECONDS));
         } finally {
             TestCleanState.closeAndTestClean(client);
+        }
+    }
+
+    @Test
+    public void testLeaseIsReturnedWhenReleasingTheInternalLockFails() throws Exception {
+        // The lease node is created before the internal lock is released. If the release of the
+        // internal lock fails - for example because the thread is interrupted while waiting for
+        // the delete to be acknowledged - then acquire() throws and the caller never receives the
+        // lease. The lease has to be returned anyway, otherwise the permit stays taken until the
+        // client session ends.
+        final Timing timing = new Timing();
+        final CuratorFramework client = CuratorFrameworkFactory.builder()
+                .connectString(server.getConnectString())
+                .sessionTimeoutMs(timing.session())
+                .connectionTimeoutMs(timing.connection())
+                .retryPolicy(new RetryOneTime(1))
+                .zookeeperFactory(FailingLockReleaseZooKeeper::new)
+                .build();
+        client.start();
+        try {
+            final InterProcessSemaphoreV2 semaphore = new InterProcessSemaphoreV2(client, "/test", 1);
+
+            // pause the acquire right after the lease node has been created
+            InterProcessSemaphoreV2.debugAcquireLatch = new CountDownLatch(1);
+            try {
+                ExecutorService service = Executors.newSingleThreadExecutor();
+                try {
+                    Future<Object> future = service.submit(new Callable<Object>() {
+                        @Override
+                        public Object call() throws Exception {
+                            semaphore.acquire();
+                            return null;
+                        }
+                    });
+
+                    // wait for the lease node to show up
+                    String leasePath = null;
+                    for (int i = 0; (leasePath == null) && (i < 100); ++i) {
+                        try {
+                            List<String> children = client.getChildren().forPath("/test/leases");
+                            if (!children.isEmpty()) {
+                                leasePath = "/test/leases/" + children.get(0);
+                            } else {
+                                timing.sleepABit();
+                            }
+                        } catch (KeeperException.NoNodeException e) {
+                            // the leases path is created together with the first lease
+                            timing.sleepABit();
+                        }
+                    }
+                    assertNotNull(leasePath, "the lease node was not created");
+
+                    // let the acquire continue - it now fails while releasing the internal lock
+                    InterProcessSemaphoreV2.debugAcquireLatch.countDown();
+                    try {
+                        future.get(timing.forWaiting().seconds(), TimeUnit.SECONDS);
+                        fail("the acquire was expected to fail");
+                    } catch (ExecutionException e) {
+                        // expected
+                    }
+
+                    // the lease must have been returned, so the permit is still available
+                    assertEquals(0, client.getChildren().forPath("/test/leases").size());
+
+                    // the internal lock node could not be deleted, remove it so that the next
+                    // acquire is able to get the lock again
+                    for (String lockChild : client.getChildren().forPath("/test/locks")) {
+                        client.delete().forPath("/test/locks/" + lockChild);
+                    }
+
+                    Lease lease = semaphore.acquire(timing.forWaiting().seconds(), TimeUnit.SECONDS);
+                    assertNotNull(lease);
+                    lease.close();
+                } finally {
+                    service.shutdownNow();
+                }
+            } finally {
+                InterProcessSemaphoreV2.debugAcquireLatch = null;
+            }
+        } finally {
+            TestCleanState.closeAndTestClean(client);
+        }
+    }
+
+    /**
+     * A ZooKeeper client that refuses to delete the internal lock node once. That makes releasing
+     * the internal lock of {@link InterProcessSemaphoreV2} fail, which is the situation the
+     * semaphore has to survive without leaking the lease node.
+     */
+    private static class FailingLockReleaseZooKeeper extends ZooKeeper {
+        private boolean failNextLockDelete = true;
+
+        FailingLockReleaseZooKeeper(
+                String connectString, int sessionTimeout, Watcher watcher, boolean canBeReadOnly)
+                throws IOException {
+            super(connectString, sessionTimeout, watcher, canBeReadOnly);
+        }
+
+        @Override
+        public void delete(String path, int version) throws InterruptedException, KeeperException {
+            if (failNextLockDelete && path.startsWith("/test/locks")) {
+                failNextLockDelete = false;
+                throw new KeeperException.NoAuthException();
+            }
+            super.delete(path, version);
         }
     }
 
