@@ -377,11 +377,24 @@ public class InterProcessSemaphoreV2 {
             } finally {
                 if (!success) {
                     returnLease(lease);
+                    // the lease has been returned, do not return it a second time
+                    lease = null;
                 }
                 client.removeWatchers();
             }
         } finally {
-            lock.release();
+            try {
+                lock.release();
+            } catch (Exception e) {
+                // Releasing the internal lock can fail, for example when the thread is interrupted
+                // while waiting for the delete to be acknowledged. The lease node has been created
+                // at that point, but this method throws, so the caller never receives the lease.
+                // Return it here, otherwise the permit stays taken until the client session ends.
+                if (lease != null) {
+                    returnLease(lease);
+                }
+                throw e;
+            }
         }
         builder.add(Preconditions.checkNotNull(lease));
         return InternalAcquireResult.CONTINUE;
